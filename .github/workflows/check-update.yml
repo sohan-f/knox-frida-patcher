@@ -8,17 +8,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: check-frida-updates
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
       - name: Get latest Frida release
         id: frida
         env:
@@ -26,63 +28,40 @@ jobs:
         run: |
           set -euo pipefail
 
-          API_URL="https://api.github.com/repos/frida/frida/releases/latest"
+          LATEST="$(gh api repos/frida/frida/releases/latest --jq .tag_name)"
 
-          HTTP_CODE=$(
-            curl -sSL \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              -o response.json \
-              -w "%{http_code}" \
-              "$API_URL"
-          )
-
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "GitHub API failed: HTTP $HTTP_CODE"
-            cat response.json
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          LATEST=$(jq -r '.tag_name // empty' response.json)
-
-          if [ -z "$LATEST" ]; then
-            echo "tag_name not found in API response"
-            cat response.json
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [[ ! "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unexpected Frida version format: $LATEST"
+            exit 1
           fi
 
           echo "version=$LATEST" >> "$GITHUB_OUTPUT"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "Latest Frida: $LATEST"
 
-      - name: Check if tag already exists
-        if: steps.frida.outputs.skip == 'false'
-        id: check
+      - name: Create tag and dispatch build if new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.frida.outputs.version }}
         run: |
           set -euo pipefail
 
-          git fetch --tags --force
-
-          if git tag -l | grep -qx "${{ steps.frida.outputs.version }}"; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Tag already exists: ${{ steps.frida.outputs.version }}"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "New version found: ${{ steps.frida.outputs.version }}"
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; nothing to do"
+            exit 0
           fi
 
-      - name: Create and push tag with PAT
-        if: steps.frida.outputs.skip == 'false' && steps.check.outputs.exists == 'false'
-        run: |
-          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>&1; then
+            echo "Tag $VERSION exists but has no release; re-dispatching build"
+            gh workflow run ci.yml --ref "$VERSION" --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$VERSION" \
+            -f sha="$SHA"
+          echo "Created tag $VERSION at $SHA"
 
-          git tag "${{ steps.frida.outputs.version }}"
-
-          git remote set-url origin "https://x-access-token:${{ secrets.PAT_PUSH_TOKEN }}@github.com/${{ github.repository }}.git"
-          git push origin "refs/tags/${{ steps.frida.outputs.version }}"
+          gh workflow run ci.yml --ref "$VERSION" --repo "$GITHUB_REPOSITORY"
+          echo "Dispatched ci.yml for $VERSION"
